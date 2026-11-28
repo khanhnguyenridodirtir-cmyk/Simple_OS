@@ -1376,23 +1376,12 @@ int libmem_dma_blocked(struct pcb_t *proc)
       break;
     case ALLOC:          break; 
 #ifdef MM_PAGING
-    case COPY_FROM_USER: {
-        /* arg_0 la chi so thanh ghi giu dia chi vung User nguon */
-        int src_rgid = reg_to_rgid(proc, ins->arg_0);
-        if (src_rgid >= 0 && is_rg_dma_busy(proc->pid, src_rgid)) {
-            return 1;
-        }
+    case COPY_FROM_USER:
+        rd = reg_to_rgid(proc, ins->arg_0);
         break;
-    }
-
-    case COPY_TO_USER: {
-        /* arg_1 la chi so thanh ghi giu dia chi vung User dich */
-        int dst_rgid = reg_to_rgid(proc, ins->arg_1);
-        if (dst_rgid >= 0 && is_rg_dma_busy(proc->pid, dst_rgid)) {
-            return 1;
-        }
+    case COPY_TO_USER:
+        wr = reg_to_rgid(proc, ins->arg_1);
         break;
-    }
 #endif
     default: break;
     }
