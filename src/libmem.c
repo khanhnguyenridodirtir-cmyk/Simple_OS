@@ -383,49 +383,45 @@ int select_vmaid(addr_t size)
 
 int libfree(struct pcb_t *proc, uint32_t reg_index)
 {
-    if (proc == NULL || proc->mm == NULL ||
-        proc->krnl == NULL || proc->krnl->mm == NULL)
+    if (proc == NULL || proc->mm == NULL || proc->krnl == NULL)
         return -1;
 
     if (reg_index >= MAXREG)
         return -1;
 
     addr_t addr = proc->regs[reg_index];
-
     if (addr == (addr_t)-1)
         return -1;
 
-    
-    pthread_mutex_lock(&kmm_lock);
     pthread_mutex_lock(&mmvm_lock);
 
     int rgid = -1;
     int ret = -1;
 
-    // Tìm trong User MM
-    struct vm_rg_struct *rgnode =
-        get_symrg_byaddr(proc->mm, addr, &rgid);
+    // 1. Tìm trong User MM trước
+    struct vm_rg_struct *rgnode = get_symrg_byaddr(proc->mm, addr, &rgid);
 
     if (rgnode != NULL && rgid >= 0)
     {
         if (!is_rg_dma_busy(proc->pid, rgid))
             ret = __free(proc, rgnode->vmaid, rgid);
+
+        pthread_mutex_unlock(&mmvm_lock);
     }
     else
     {
-        // Tim trong kernel mem
-        rgid = -1;
-        rgnode = get_symrg_byaddr(proc->krnl->mm, addr, &rgid);
+        // 2. Nha lock cho syscall 17
+        pthread_mutex_unlock(&mmvm_lock);
 
-        if (rgnode != NULL && rgid >= 0)
-            ret = __kmem_free(proc, rgnode->vmaid, rgid);
+        struct sc_regs regs = {0};
+        regs.a1 = SYSMEM_KMEM_FREE;
+        regs.a2 = addr;
+
+        ret = _syscall(proc->krnl, proc->pid, 17, &regs);
     }
 
     if (ret == 0)
         proc->regs[reg_index] = (addr_t)-1;
-
-    pthread_mutex_unlock(&mmvm_lock);
-    pthread_mutex_unlock(&kmm_lock);
 
     return ret;
 }
@@ -974,43 +970,25 @@ static int validate_mem_region(struct mm_struct *mm, int vmaid, int rgid,
  *@size: memory size
  */
 
-int libkmem_malloc(struct pcb_t * caller, uint32_t size, uint32_t reg_index)
+int libkmem_malloc(struct pcb_t *caller, uint32_t size, uint32_t reg_index)
 {
-  /*
-   * TODO: provide OS level management
-   *       and forward the request to helper
-   */
-  // B1: Kiem tra tien dieu kien cap phat Kernel Memory
-   pthread_mutex_lock(&kmm_lock);
-   pthread_mutex_lock(&mmvm_lock);
-  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL ||
-      caller->krnl->mram == NULL || size == 0 ||
-      reg_index >= MAXREG){
-        pthread_mutex_unlock(&mmvm_lock);
-        pthread_mutex_unlock(&kmm_lock);
-        return -1;
+  // B1: Kiem tra tham so phia user-space (khong truy cap truc tiep krnl->mm)
+  if (caller == NULL || caller->krnl == NULL ||
+      size == 0 || reg_index >= MAXREG) {
+    return -1;
   }
 
-  /*
-   * TODO: provide OS kmem allocation validation
-   */
-  // B2: Chuyen yeu cau den bo cap phat Kernel Memory
-  addr_t alloc_addr = 0;
-  int rgid =find_free_symrg(caller->krnl->mm);
-  if(rgid==-1){
-    pthread_mutex_unlock(&mmvm_lock);
-    pthread_mutex_unlock(&kmm_lock);
+  // B2: Dong goi tham so va goi syscall 17 (SYSMEM_KMALLOC)
+  struct sc_regs regs = {0};
+  regs.a1 = SYSMEM_KMALLOC;
+  regs.a2 = (arg_t)size;
+
+  if (_syscall(caller->krnl, caller->pid, 17, &regs) < 0) {
     return -1;
   }
-  if (__kmalloc(caller, 0, rgid, size, &alloc_addr) == (addr_t)-1){
-    pthread_mutex_unlock(&mmvm_lock);
-    pthread_mutex_unlock(&kmm_lock);
-    return -1;
-  }
-  caller->regs[reg_index] = alloc_addr;
-  // B3: Giu cung quy uoc voi liballoc: thanh cong tra ve 0
-  pthread_mutex_unlock(&mmvm_lock);
-  pthread_mutex_unlock(&kmm_lock);
+
+  // B3: Nhan dia chi ao kernel tra ve tu regs.a3 va luu vao thanh ghi process
+  caller->regs[reg_index] = (addr_t)regs.a3;
   return 0;
 }
 
@@ -1193,6 +1171,53 @@ int __kmem_free(struct pcb_t *caller, int vmaid, int rgid)
     return 0;
 }
 
+int kmem_sys_malloc(struct pcb_t *caller, addr_t size, addr_t *alloc_addr)
+{
+    pthread_mutex_lock(&kmm_lock);
+    pthread_mutex_lock(&mmvm_lock);
+
+    if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL ||
+        alloc_addr == NULL || size == 0) {
+        pthread_mutex_unlock(&mmvm_lock);
+        pthread_mutex_unlock(&kmm_lock);
+        return -1;
+    }
+
+    int rgid = find_free_symrg(caller->krnl->mm);
+    if (rgid < 0 || __kmalloc(caller, 0, rgid, size, alloc_addr) == (addr_t)-1) {
+        pthread_mutex_unlock(&mmvm_lock);
+        pthread_mutex_unlock(&kmm_lock);
+        return -1;
+    }
+
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&kmm_lock);
+    return 0;
+}
+
+int kmem_sys_free(struct pcb_t *caller, addr_t addr)
+{
+    pthread_mutex_lock(&kmm_lock);
+    pthread_mutex_lock(&mmvm_lock);
+
+    if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL) {
+        pthread_mutex_unlock(&mmvm_lock);
+        pthread_mutex_unlock(&kmm_lock);
+        return -1;
+    }
+
+    int rgid = -1;
+    struct vm_rg_struct *rgnode = get_symrg_byaddr(caller->krnl->mm, addr, &rgid);
+    int ret = -1;
+
+    if (rgnode != NULL && rgid >= 0) {
+        ret = __kmem_free(caller, rgnode->vmaid, rgid);
+    }
+
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&kmm_lock);
+    return ret;
+}
 /*========================DMA HELPER=====================*/
 /* ============================================================================
  * [SYNC-DMA] Tom tat cac bo sung dong bo hoa cho module DMA:
@@ -1602,149 +1627,187 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
   return 0;
 }
 
-int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
+/* kmem_sys_copy_from_user - kernel handler cho SYSMEM_COPY_FROM_USER
+ * @caller: tien trinh goi syscall
+ * @src_addr: dia chi ao nguon trong User MM
+ * @dst_addr: dia chi ao dich trong Kernel MM
+ * @offset: do lech bat dau copy trong region
+ * @size: so byte can copy
+ */
+int kmem_sys_copy_from_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_addr,
+                            uint32_t offset, uint32_t size)
 {
-  /* TODO: provide OS level management kmem
-   */
-  /*
-   * TODO: Map kernel address range
-   */
-  //__read_user_mem(...)
-  //__write_kernel_mem(...);
+  // B1: Khoa dung thu tu kmm_lock -> mmvm_lock
   pthread_mutex_lock(&kmm_lock);
   pthread_mutex_lock(&mmvm_lock);
-  // B1: Kiem tra hai region va toan bo khoang copy truoc khi ghi du lieu
+
+  // B2: Kiem tra dieu kien dau vao va User/Kernel MM
   if (caller == NULL || caller->mm == NULL ||
       caller->krnl == NULL || caller->krnl->mm == NULL ||
-      size == 0 || source >= 10 || destination >= 10) {
+      size == 0) {
     pthread_mutex_unlock(&mmvm_lock);
     pthread_mutex_unlock(&kmm_lock);
     return -1;
   }
-  int SourceRgid=-1 ;
-  int destinationRgid =-1;
-  addr_t src_addr = caller->regs[source];
-  addr_t dst_addr = caller->regs[destination];
  
-  struct vm_rg_struct *user_region= get_symrg_byaddr(caller->mm, src_addr, &SourceRgid);
-  struct vm_rg_struct *kernel_region =get_symrg_byaddr(caller->krnl->mm,dst_addr,&destinationRgid);
-  
+  // B3: Tim region va rgid trong User MM va Kernel MM theo dia chi ao
+  int source_rgid = -1;
+  int dest_rgid = -1;
+  struct vm_rg_struct *user_region = get_symrg_byaddr(caller->mm, src_addr, &source_rgid);
+  struct vm_rg_struct *kernel_region = get_symrg_byaddr(caller->krnl->mm, dst_addr, &dest_rgid);
 
-  if (user_region == NULL || kernel_region == NULL ||SourceRgid==-1 || destinationRgid==-1){
+  if (user_region == NULL || kernel_region == NULL ||
+      source_rgid == -1 || dest_rgid == -1) {
     pthread_mutex_unlock(&mmvm_lock);
     pthread_mutex_unlock(&kmm_lock);
     return -1;
   }
-    // B2: Lay VMA ID tu tung region
+ 
+  // B4: Lay VMA ID va kiem tra toan bo khoang [offset, offset + size)
   int user_vmaid = user_region->vmaid;
   int kernel_vmaid = kernel_region->vmaid;
 
-  if (user_vmaid < 0 || kernel_vmaid < 0){
+  if (user_vmaid < 0 || kernel_vmaid < 0 ||
+      validate_mem_region(caller->mm, user_vmaid, source_rgid, offset, size) < 0 ||
+      validate_mem_region(caller->krnl->mm, kernel_vmaid, dest_rgid, offset, size) < 0) {
     pthread_mutex_unlock(&mmvm_lock);
     pthread_mutex_unlock(&kmm_lock);
     return -1;
-  
   }
  
-   // B3: Kiem tra toan bo khoang copy truoc khi ghi
-  if (validate_mem_region(caller->mm, user_vmaid,
-                          SourceRgid, offset, size) < 0 ||
-      validate_mem_region(caller->krnl->mm, kernel_vmaid,
-                          destinationRgid, offset, size) < 0){
-      pthread_mutex_unlock(&mmvm_lock);
-      pthread_mutex_unlock(&kmm_lock);
-      return -1;
-  }
-  // B4: Copy tung byte tu User MM sang Kernel MM
-  for (uint32_t i = 0; i < size; i++)
-  {
+  // B5: Copy tung byte tu User MM sang Kernel MM
+  for (uint32_t i = 0; i < size; i++) {
     BYTE data;
-
-    if (__read_user_mem(caller, user_vmaid,
-                        SourceRgid, (addr_t)offset + i, &data) < 0 ||
-        __write_kernel_mem(caller, kernel_vmaid,
-                           destinationRgid, (addr_t)offset + i, data) < 0){
+    if (__read_user_mem(caller, user_vmaid, source_rgid, (addr_t)offset + i, &data) < 0 ||
+        __write_kernel_mem(caller, kernel_vmaid, dest_rgid, (addr_t)offset + i, data) < 0) {
       pthread_mutex_unlock(&mmvm_lock);
       pthread_mutex_unlock(&kmm_lock);
       return -1;
     }
   }
-   pthread_mutex_unlock(&mmvm_lock);
-   pthread_mutex_unlock(&kmm_lock);
-   
-  return 0;
-}
-int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
-{
-  /* TODO: provide OS level management kmem
-   */
-  /*
-   * TODO: Map kernel address range
-   */
-  //__read_kernel_mem(...)
-  //__write_user_mem(...);
-  pthread_mutex_lock(&kmm_lock);
-  pthread_mutex_lock(&mmvm_lock);
-  if (caller == NULL || caller->mm == NULL ||
-    caller->krnl == NULL || caller->krnl->mm == NULL ||
-    size == 0 || source >= 10 || destination >= 10) {
-      pthread_mutex_unlock(&mmvm_lock);
-      pthread_mutex_unlock(&kmm_lock);
-      return -1;
-    }
-  // B1: Lay region tu Kernel MM va User MM
-  // Lấy địa chỉ ảo thực tế từ thanh ghi của tiến trình
-  addr_t src_addr = caller->regs[source];
-  addr_t dst_addr = caller->regs[destination];
-
-  int SourceRgid = -1;
-  int destinationRgid = -1;
-  struct vm_rg_struct *kernel_region = get_symrg_byaddr(caller->krnl->mm, src_addr, &SourceRgid);
-  struct vm_rg_struct *user_region = get_symrg_byaddr(caller->mm, dst_addr, &destinationRgid);
-
-  if (kernel_region == NULL || user_region == NULL||SourceRgid==-1||destinationRgid==-1){
-    pthread_mutex_unlock(&mmvm_lock);
-    pthread_mutex_unlock(&kmm_lock);
-    return -1;
-  }
-  // B2: Lay VMA ID tu tung region
-  int kernel_vmaid = kernel_region->vmaid;
-  int user_vmaid = user_region->vmaid;
-
-  if (kernel_vmaid < 0 || user_vmaid < 0)
-    {
-      pthread_mutex_unlock(&mmvm_lock);
-      pthread_mutex_unlock(&kmm_lock);
-      return -1;
-    }
-  // B3: Kiem tra toan bo khoang copy truoc khi ghi
-  if (validate_mem_region(caller->krnl->mm, kernel_vmaid,
-                          SourceRgid, offset, size) < 0 ||
-      validate_mem_region(caller->mm, user_vmaid,
-                        destinationRgid, offset, size) < 0){
-      pthread_mutex_unlock(&mmvm_lock);
-      pthread_mutex_unlock(&kmm_lock);
-      return -1;
-  }
-  // B4: Copy tung byte tu Kernel MM sang User MM
-  for (uint32_t i = 0; i < size; i++)
-  {
-    BYTE data;
-
-    if (__read_kernel_mem(caller, kernel_vmaid,
-                          SourceRgid, (addr_t)offset + i, &data) < 0 ||
-        __write_user_mem(caller, user_vmaid,
-                         destinationRgid, (addr_t)offset + i, data) < 0){
-      pthread_mutex_unlock(&mmvm_lock);
-      pthread_mutex_unlock(&kmm_lock);
-      return -1;
-    }
-  }
+  
   pthread_mutex_unlock(&mmvm_lock);
   pthread_mutex_unlock(&kmm_lock);
   return 0;
 }
 
+/* kmem_sys_copy_to_user - kernel handler cho SYSMEM_COPY_TO_USER
+ * @caller: tien trinh goi syscall
+ * @src_addr: dia chi ao nguon trong Kernel MM
+ * @dst_addr: dia chi ao dich trong User MM
+ * @offset: do lech bat dau copy trong region
+ * @size: so byte can copy
+ */
+int kmem_sys_copy_to_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_addr,
+                          uint32_t offset, uint32_t size)
+{
+  // B1: Khoa dung thu tu kmm_lock -> mmvm_lock
+  pthread_mutex_lock(&kmm_lock);
+  pthread_mutex_lock(&mmvm_lock);
+
+  // B2: Kiem tra dieu kien dau vao va Kernel/User MM
+  if (caller == NULL || caller->mm == NULL ||
+      caller->krnl == NULL || caller->krnl->mm == NULL ||
+      size == 0) {
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&kmm_lock);
+    return -1;
+  }
+ 
+  // B3: Tim region va rgid trong Kernel MM va User MM theo dia chi ao
+  int source_rgid = -1;
+  int dest_rgid = -1;
+  struct vm_rg_struct *kernel_region = get_symrg_byaddr(caller->krnl->mm, src_addr, &source_rgid);
+  struct vm_rg_struct *user_region = get_symrg_byaddr(caller->mm, dst_addr, &dest_rgid);
+
+  if (kernel_region == NULL || user_region == NULL ||
+      source_rgid == -1 || dest_rgid == -1) {
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&kmm_lock);
+    return -1;
+  }
+ 
+  // B4: Lay VMA ID va kiem tra toan bo khoang [offset, offset + size)
+  int kernel_vmaid = kernel_region->vmaid;
+  int user_vmaid = user_region->vmaid;
+
+  if (kernel_vmaid < 0 || user_vmaid < 0 ||
+      validate_mem_region(caller->krnl->mm, kernel_vmaid, source_rgid, offset, size) < 0 ||
+      validate_mem_region(caller->mm, user_vmaid, dest_rgid, offset, size) < 0) {
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&kmm_lock);
+    return -1;
+  }
+ 
+  // B5: Copy tung byte tu Kernel MM sang User MM
+  for (uint32_t i = 0; i < size; i++) {
+    BYTE data;
+    if (__read_kernel_mem(caller, kernel_vmaid, source_rgid, (addr_t)offset + i, &data) < 0 ||
+        __write_user_mem(caller, user_vmaid, dest_rgid, (addr_t)offset + i, data) < 0) {
+      pthread_mutex_unlock(&mmvm_lock);
+      pthread_mutex_unlock(&kmm_lock);
+      return -1;
+    }
+  }
+ 
+  pthread_mutex_unlock(&mmvm_lock);
+  pthread_mutex_unlock(&kmm_lock);
+  return 0;
+}
+/*
+  libkmem_copy_from_user :  La interface goi cua lenh [copy_from_user]
+  *@ caller : process goi den 
+  *@ source : thanh ghi nguon chua dia chi tu vung user space
+  *@ destination : thanh ghi dich chua dia chi vung nho cua kernel space
+  *@ offset : Do lech cua vung nho
+  *@ size : So kich thuoc vung nho copy
+*/
+int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t destination,
+                          uint32_t offset, uint32_t size)
+{
+  // B1: Kiem tra tham so phia user-space (khong truy cap truc tiep krnl->mm)
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
+      size == 0 || source >= MAXREG || destination >= MAXREG) {
+    return -1;
+  }
+
+  // B2: Lay dia chi ao tu thanh ghi va goi syscall 17 (SYSMEM_COPY_FROM_USER)
+  struct sc_regs regs = {0};
+  regs.a1 = SYSMEM_COPY_FROM_USER;
+  regs.a2 = (arg_t)caller->regs[source];
+  regs.a3 = (arg_t)caller->regs[destination];
+  regs.a4 = (arg_t)offset;
+  regs.a5 = (arg_t)size;
+
+  return _syscall(caller->krnl, caller->pid, 17, &regs);
+}
+/*
+  libkmem_copy_to_user :  La interface goi cua lenh [copy_to_user]
+  *@ caller : process goi den 
+  *@ source : thanh ghi nguon chua dia chi tu vung kernel space
+  *@ destination : thanh ghi dich chua dia chi vung nho cua user space
+  *@ offset : Do lech cua vung nho
+  *@ size : So kich thuoc vung nho copy
+*/
+int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destination,
+                        uint32_t offset, uint32_t size)
+{
+  // B1: Kiem tra tham so phia user-space (khong truy cap truc tiep krnl->mm)
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
+      size == 0 || source >= MAXREG || destination >= MAXREG) {
+    return -1;
+  }
+
+  // B2: Lay dia chi ao tu thanh ghi va goi syscall 17 (SYSMEM_COPY_TO_USER)
+  struct sc_regs regs = {0};
+  regs.a1 = SYSMEM_COPY_TO_USER;
+  regs.a2 = (arg_t)caller->regs[source];
+  regs.a3 = (arg_t)caller->regs[destination];
+  regs.a4 = (arg_t)offset;
+  regs.a5 = (arg_t)size;
+
+  return _syscall(caller->krnl, caller->pid, 17, &regs);
+}
 
 /*__read_kernel_mem - read value in kernel region memory
  *@caller: caller
