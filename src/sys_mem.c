@@ -75,9 +75,33 @@ int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
    case SYSMEM_IO_WRITE:
             ret = MEMPHY_write(krnl->mram, regs->a2, regs->a3);
             break;
+   case SYSMEM_KMALLOC: {
+            addr_t alloc_addr = 0;
+            ret = kmem_sys_malloc(caller, (addr_t)regs->a2, &alloc_addr);
+            if (ret == 0)
+                regs->a3 = alloc_addr;
+            break;
+   }
+   case SYSMEM_KMEM_FREE:
+            ret = kmem_sys_free(caller, (addr_t)regs->a2);
+            break;
+   case SYSMEM_COPY_FROM_USER:
+            ret = kmem_sys_copy_from_user(caller,
+                                          (addr_t)regs->a2,
+                                          (addr_t)regs->a3,
+                                          (uint32_t)regs->a4,
+                                          (uint32_t)regs->a5);
+            break;
+   case SYSMEM_COPY_TO_USER:
+            ret = kmem_sys_copy_to_user(caller,
+                                        (addr_t)regs->a2,
+                                        (addr_t)regs->a3,
+                                        (uint32_t)regs->a4,
+                                        (uint32_t)regs->a5);
+            break;
    default:
             printf("Memop code: %ld\n", memop);
-            ret=-1;
+            ret = -1;
             break;
    }
    
