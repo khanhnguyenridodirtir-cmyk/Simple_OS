@@ -29,3 +29,76 @@ Thư mục này chứa bộ kiểm thử đơn vị (Unit Test) và kiểm thử
 
 ```bash
 make clean
+```
+Và sau đó chạy 
+```bash
+make os
+```
+Và sau đó chạy:
+
+```bash
+make os
+```
+
+## 3. Hướng dẫn Biên dịch và Chạy Test
+Tất cả các lệnh bên dưới đều được thực thi tại thư mục gốc của dự án (Simple_OS/).
+
+**Cách 1: Chạy tất cả các test (Khuyến nghị)**
+
+Sử dụng target test_all để tự động biên dịch và chạy tuần tự toàn bộ bộ test:
+
+```bash
+make test_all
+```
+> Lưu ý: Lệnh sử dụng toán tử && nên nếu một bộ test gặp lỗi và trả về mã thoát khác 0, chuỗi kiểm thử sẽ dừng ngay tại bộ test đó để tiện khoanh vùng lỗi).
+
+**Cách 2: Chạy từng test liên quan**
+
+Nếu chỉ muốn kiểm tra riêng từng phân hệ, gọi đúng target tương ứng trong Makefile rồi chạy tệp thực thi vừa sinh ra:
+
+### Kiểm thử bộ nhớ vật lý (MEMPHY):
+
+```bash
+make test_memphy && ./test_memphy
+```
+
+### Kiểm thử phân trang 5 cấp 64-bit & VMA (MM64 & mm-vm):
+
+```bash
+make test_mm64 && ./test_mm64
+```
+### Kiểm thử thư viện cấp phát & đọc/ghi bộ nhớ (libmem):
+
+```bash
+make test_libmem &&./test_libmem
+```
+### Kiểm thử lời gọi hệ thống bộ nhớ (syscall 17):
+
+```bash
+make test_syscall17 &&./test_syscall17
+```
+### Kiểm thử tích hợp toàn phân hệ bộ nhớ (Integration Test):
+
+```bash
+make test_integration_mem && ./test_integration_mem
+```
+### Kiểm thử hàng đợi ưu tiên (queue):
+
+```bash
+make test_queue && ./test_queue
+```
+> Nếu chưa khai báo target trong Makefile, biên dịch trực tiếp bằng lệnh: gcc -Iinclude -DMLQ_SCHED test/test_queue.c src/queue.c -o test_queue && ./test_queue 
+
+### Kiểm thử khóa đồng bộ bộ lập lịch đa CPU (sched):
+
+```bash
+make test_sched_lock && ./test_sched_lock
+```
+> Nếu chưa khai báo target trong Makefile, biên dịch trực tiếp bằng lệnh: gcc -Iinclude -DMLQ_SCHED -pthread test/test_sched_lock.c src/sched.c src/queue.c -o test_sched_lock && ./test_sched_lock 
+
+## 4. Dọn dẹp tệp biên dịch
+Để xóa toàn bộ các tệp nhị phân test_*, tệp đối tượng obj/*.o và tệp sinh tự động src/syscalltbl.lst:
+
+```bash
+make clean
+```
