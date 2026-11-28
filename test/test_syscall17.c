@@ -53,9 +53,11 @@ struct sc17_test_env {
     struct memphy_struct mram;
     struct memphy_struct mswp;
     struct memphy_struct *mswp_arr[PAGING_MAX_MMSWP];
+    struct mm_struct kmm;
     struct queue_t running_list;
     int mram_ready;
     int mswp_ready;
+    int kmm_ready;
 };
 
 static void sc17_cleanup_mm(struct mm_struct *mm)
@@ -103,6 +105,10 @@ static void sc17_env_init(struct sc17_test_env *env, int ram_frames, int swp_fra
     env->krnl.active_mswp = env->mswp_ready ? &env->mswp : NULL;
     env->krnl.active_mswp_id = 0;
     env->krnl.running_list = &env->running_list;
+
+    init_mm(&env->kmm, NULL);
+    env->krnl.mm = &env->kmm;
+    env->kmm_ready = 1;
 }
 
 static void sc17_proc_init(struct sc17_test_env *env, struct pcb_t *proc,
@@ -114,6 +120,10 @@ static void sc17_proc_init(struct sc17_test_env *env, struct pcb_t *proc,
     proc->krnl = &env->krnl;
     proc->mm = mm;
     init_mm(mm, proc);
+
+    for (int i = 0; i < MAXREG; i++) {
+        proc->regs[i] = (addr_t)-1;
+    }
 
     if (add_to_running && env->running_list.size < MAX_QUEUE_SIZE) {
         env->running_list.proc[env->running_list.size++] = proc;
@@ -518,7 +528,197 @@ static void run_sc17_15(void)
     sc17_proc_destroy(&proc2, &mm2);
     sc17_env_destroy(&env);
 }
+/* SC17-16: Goi syscall 17 voi SYSMEM_KMALLOC va kiem tra cap phat RAM lien tuc */
+static void run_sc17_16(void)
+{
+    struct sc17_test_env env;
+    struct pcb_t proc;
+    struct mm_struct mm;
 
+    sc17_env_init(&env, 8, 4);
+    sc17_proc_init(&env, &proc, &mm, 1716, 1);
+
+    addr_t page_sz = (addr_t)test_memphy_page_size();
+    struct sc_regs regs = {0};
+    regs.a1 = SYSMEM_KMALLOC;
+    regs.a2 = 2 * page_sz; /* size = 2 pages */
+    regs.a3 = 0;           /* reg_index = 0 (neu dung reg) hoac out_addr */
+
+    TEST_ASSERT_EQ(0, __sys_memmap(&env.krnl, proc.pid, &regs));
+    TEST_ASSERT_EQ(0, env.kmm.symrgtbl[0].rg_start);
+    TEST_ASSERT_EQ(2 * page_sz, env.kmm.symrgtbl[0].rg_end);
+    TEST_ASSERT(PAGING_PAGE_PRESENT(pte_get_entry(&env.kmm, 0, &proc)) != 0);
+    TEST_ASSERT(PAGING_PAGE_PRESENT(pte_get_entry(&env.kmm, 1, &proc)) != 0);
+    TEST_ASSERT(env.kmm.fifo_pgn == NULL);
+
+    /* Tu choi size = 0 */
+    memset(&regs, 0, sizeof(regs));
+    regs.a1 = SYSMEM_KMALLOC;
+    regs.a2 = 0;
+    regs.a3 = 1;
+    TEST_ASSERT_EQ(-1, __sys_memmap(&env.krnl, proc.pid, &regs));
+
+    sc17_proc_destroy(&proc, &mm);
+    sc17_env_destroy(&env);
+}
+
+/* SC17-17: Goi syscall 17 voi SYSMEM_KMEM_FREE va tu choi double-free / dia chi sai */
+static void run_sc17_17(void)
+{
+    struct sc17_test_env env;
+    struct pcb_t proc;
+    struct mm_struct mm;
+
+    sc17_env_init(&env, 8, 4);
+    sc17_proc_init(&env, &proc, &mm, 1717, 1);
+
+    addr_t page_sz = (addr_t)test_memphy_page_size();
+    TEST_ASSERT_EQ(0, libkmem_malloc(&proc, (uint32_t)page_sz, 2));
+    addr_t kaddr = proc.regs[2];
+    TEST_ASSERT_EQ(0, kaddr);
+
+    /* Goi truc tiep SYSMEM_KMEM_FREE qua __sys_memmap */
+    struct sc_regs regs = {0};
+    regs.a1 = SYSMEM_KMEM_FREE;
+    regs.a2 = kaddr;
+    TEST_ASSERT_EQ(0, __sys_memmap(&env.krnl, proc.pid, &regs));
+    TEST_ASSERT_EQ(0, env.kmm.symrgtbl[0].rg_start);
+    TEST_ASSERT_EQ(0, env.kmm.symrgtbl[0].rg_end);
+
+    /* Double-free hoac dia chi khong ton tai phai tra ve -1 */
+    TEST_ASSERT_EQ(-1, __sys_memmap(&env.krnl, proc.pid, &regs));
+    regs.a2 = 0xDEAD0000ULL;
+    TEST_ASSERT_EQ(-1, __sys_memmap(&env.krnl, proc.pid, &regs));
+
+    sc17_proc_destroy(&proc, &mm);
+    sc17_env_destroy(&env);
+}
+
+/* SC17-18: Goi syscall 17 voi SYSMEM_COPY_FROM_USER va SYSMEM_COPY_TO_USER */
+static void run_sc17_18(void)
+{
+    struct sc17_test_env env;
+    struct pcb_t proc;
+    struct mm_struct mm;
+
+    sc17_env_init(&env, 8, 4);
+    sc17_proc_init(&env, &proc, &mm, 1718, 1);
+
+    TEST_ASSERT_EQ(0, liballoc(&proc, 256, 0));
+    TEST_ASSERT_EQ(0, libkmem_malloc(&proc, 256, 1));
+
+    for (int i = 0; i < 8; ++i) {
+        TEST_ASSERT_EQ(0, libwrite(&proc, (BYTE)(0x40 + i), 0, (addr_t)(16 + i)));
+    }
+
+    /* Copy User (reg 0) -> Kernel (reg 1) qua __sys_memmap */
+    struct sc_regs regs_in = {0};
+    regs_in.a1 = SYSMEM_COPY_FROM_USER;
+    regs_in.a2 = 0;  /* source reg index */
+    regs_in.a3 = 1;  /* destination reg index */
+    regs_in.a4 = 16; /* offset */
+    regs_in.a5 = 8;  /* size */
+    TEST_ASSERT_EQ(0, __sys_memmap(&env.krnl, proc.pid, &regs_in));
+
+    /* Ghi de du lieu rac len vung User */
+    for (int i = 0; i < 8; ++i) {
+        TEST_ASSERT_EQ(0, libwrite(&proc, (BYTE)0xAA, 0, (addr_t)(16 + i)));
+    }
+
+    /* Copy Kernel (reg 1) -> User (reg 0) qua __sys_memmap */
+    struct sc_regs regs_out = {0};
+    regs_out.a1 = SYSMEM_COPY_TO_USER;
+    regs_out.a2 = 1;  /* source reg index */
+    regs_out.a3 = 0;  /* destination reg index */
+    regs_out.a4 = 16; /* offset */
+    regs_out.a5 = 8;  /* size */
+    TEST_ASSERT_EQ(0, __sys_memmap(&env.krnl, proc.pid, &regs_out));
+
+    uint32_t dst_reg = 7;
+    for (int i = 0; i < 8; ++i) {
+        TEST_ASSERT_EQ(0, libread(&proc, 0, (addr_t)(16 + i), &dst_reg));
+        TEST_ASSERT_EQ((uint64_t)(0x40 + i), proc.regs[dst_reg]);
+    }
+
+    sc17_proc_destroy(&proc, &mm);
+    sc17_env_destroy(&env);
+}
+
+/* SC17-19: Tu choi SYSMEM_COPY_FROM_USER / TO_USER khi tham so sai, vuot bien hoac reg >= MAXREG */
+static void run_sc17_19(void)
+{
+    struct sc17_test_env env;
+    struct pcb_t proc;
+    struct mm_struct mm;
+
+    sc17_env_init(&env, 8, 4);
+    sc17_proc_init(&env, &proc, &mm, 1719, 1);
+
+    TEST_ASSERT_EQ(0, liballoc(&proc, 64, 0));
+    TEST_ASSERT_EQ(0, libkmem_malloc(&proc, 64, 1));
+
+    struct sc_regs regs = {0};
+    /* 1. size == 0 */
+    regs.a1 = SYSMEM_COPY_FROM_USER;
+    regs.a2 = 0; regs.a3 = 1; regs.a4 = 0; regs.a5 = 0;
+    TEST_ASSERT_EQ(-1, __sys_memmap(&env.krnl, proc.pid, &regs));
+
+    /* 2. Vuot bien region (offset + size > 64) */
+    regs.a4 = 50; regs.a5 = 32;
+    TEST_ASSERT_EQ(-1, __sys_memmap(&env.krnl, proc.pid, &regs));
+
+    /* 3. Chi so thanh ghi ngoai pham vi MAXREG */
+    regs.a2 = MAXREG; regs.a3 = 1; regs.a4 = 0; regs.a5 = 8;
+    TEST_ASSERT_EQ(-1, __sys_memmap(&env.krnl, proc.pid, &regs));
+
+    /* 4. Thanh ghi chua duoc cap phat vung nho */
+    regs.a1 = SYSMEM_COPY_TO_USER;
+    regs.a2 = 1; regs.a3 = 4; regs.a4 = 0; regs.a5 = 8;
+    TEST_ASSERT_EQ(-1, __sys_memmap(&env.krnl, proc.pid, &regs));
+
+    sc17_proc_destroy(&proc, &mm);
+    sc17_env_destroy(&env);
+}
+
+/* SC17-20: Dong thoi goi SYSMEM_KMALLOC / COPY tu nhieu process qua Syscall 17 */
+static void run_sc17_20(void)
+{
+    struct sc17_test_env env;
+    struct pcb_t proc_a, proc_b;
+    struct mm_struct mm_a, mm_b;
+
+    sc17_env_init(&env, 8, 4);
+    sc17_proc_init(&env, &proc_a, &mm_a, 17201, 1);
+    sc17_proc_init(&env, &proc_b, &mm_b, 17202, 1);
+
+    TEST_ASSERT_EQ(0, liballoc(&proc_a, 128, 0));
+    TEST_ASSERT_EQ(0, liballoc(&proc_b, 128, 0));
+    TEST_ASSERT_EQ(0, libkmem_malloc(&proc_a, 128, 1));
+    TEST_ASSERT_EQ(0, libkmem_malloc(&proc_b, 128, 1));
+
+    /* Hai vung kernel cua proc_a va proc_b trong env.kmm khong duoc chong lan */
+    TEST_ASSERT_NEQ(proc_a.regs[1], proc_b.regs[1]);
+
+    TEST_ASSERT_EQ(0, libwrite(&proc_a, (BYTE)0x1A, 0, 0));
+    TEST_ASSERT_EQ(0, libwrite(&proc_b, (BYTE)0x2B, 0, 0));
+    TEST_ASSERT_EQ(0, libkmem_copy_from_user(&proc_a, 0, 1, 0, 1));
+    TEST_ASSERT_EQ(0, libkmem_copy_from_user(&proc_b, 0, 1, 0, 1));
+
+    TEST_ASSERT_EQ(0, libwrite(&proc_a, (BYTE)0x00, 0, 0));
+    TEST_ASSERT_EQ(0, libwrite(&proc_b, (BYTE)0x00, 0, 0));
+    TEST_ASSERT_EQ(0, libkmem_copy_to_user(&proc_a, 1, 0, 0, 1));
+    TEST_ASSERT_EQ(0, libkmem_copy_to_user(&proc_b, 1, 0, 0, 1));
+
+    uint32_t dst_reg = 7;
+    TEST_ASSERT_EQ(0, libread(&proc_a, 0, 0, &dst_reg));
+    TEST_ASSERT_EQ(0x1A, proc_a.regs[dst_reg]);
+    TEST_ASSERT_EQ(0, libread(&proc_b, 0, 0, &dst_reg));
+    TEST_ASSERT_EQ(0x2B, proc_b.regs[dst_reg]);
+
+    sc17_proc_destroy(&proc_a, &mm_a);
+    sc17_proc_destroy(&proc_b, &mm_b);
+    sc17_env_destroy(&env);
+}
 #define RUN_TEST(id, description, function) do { \
     test_begin((id), (description)); \
     function(); \
@@ -542,7 +742,11 @@ int main(void)
     RUN_TEST("SC17-13", "Validate kernel krnl_t interface integrity", run_sc17_13);
     RUN_TEST("SC17-14", "Sequential syscall invocations preserve state", run_sc17_14);
     RUN_TEST("SC17-15", "Concurrent syscalls from two processes", run_sc17_15);
-
+    RUN_TEST("SC17-16", "Invoke syscall 17 with SYSMEM_KMALLOC", run_sc17_16);
+    RUN_TEST("SC17-17", "Invoke syscall 17 with SYSMEM_KMEM_FREE and reject invalid free", run_sc17_17);
+    RUN_TEST("SC17-18", "Invoke syscall 17 with SYSMEM_COPY_FROM_USER and SYSMEM_COPY_TO_USER", run_sc17_18);
+    RUN_TEST("SC17-19", "Reject out-of-bounds and invalid register indices on copy syscalls", run_sc17_19);
+    RUN_TEST("SC17-20", "Isolate kernel regions across multiple processes via syscall 17", run_sc17_20);
     test_summary();
     return 0;
 }

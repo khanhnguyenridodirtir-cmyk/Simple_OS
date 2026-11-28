@@ -36,5 +36,5 @@ int libmem_dma_complete(uint32_t *pid, uint32_t *src_rg, uint32_t *dst_rg,
 
 int kmem_sys_malloc(struct pcb_t *caller, addr_t size, addr_t *alloc_addr);
 int kmem_sys_free(struct pcb_t *caller, addr_t addr);
-int kmem_sys_copy_from_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_addr, uint32_t offset, uint32_t size);
-int kmem_sys_copy_to_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_addr, uint32_t offset, uint32_t size);
+int kmem_sys_copy_from_user(struct pcb_t *caller, addr_t src, addr_t dst, uint32_t offset, uint32_t size);
+int kmem_sys_copy_to_user(struct pcb_t *caller, addr_t src, addr_t dst, uint32_t offset, uint32_t size);

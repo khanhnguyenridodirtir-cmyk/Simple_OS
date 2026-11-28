@@ -1376,8 +1376,23 @@ int libmem_dma_blocked(struct pcb_t *proc)
       break;
     case ALLOC:          break; 
 #ifdef MM_PAGING
-    case COPY_FROM_USER: rd = (int) ins->arg_0; break; /* Lenh syscall kernel vẫn truyền thẳng rgid */
-    case COPY_TO_USER:   wr = (int) ins->arg_1; break;
+    case COPY_FROM_USER: {
+        /* arg_0 la chi so thanh ghi giu dia chi vung User nguon */
+        int src_rgid = reg_to_rgid(proc, ins->arg_0);
+        if (src_rgid >= 0 && is_rg_dma_busy(proc->pid, src_rgid)) {
+            return 1;
+        }
+        break;
+    }
+
+    case COPY_TO_USER: {
+        /* arg_1 la chi so thanh ghi giu dia chi vung User dich */
+        int dst_rgid = reg_to_rgid(proc, ins->arg_1);
+        if (dst_rgid >= 0 && is_rg_dma_busy(proc->pid, dst_rgid)) {
+            return 1;
+        }
+        break;
+    }
 #endif
     default: break;
     }
@@ -1634,7 +1649,7 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
  * @offset: do lech bat dau copy trong region
  * @size: so byte can copy
  */
-int kmem_sys_copy_from_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_addr,
+int kmem_sys_copy_from_user(struct pcb_t *caller, addr_t src, addr_t dst,
                             uint32_t offset, uint32_t size)
 {
   // B1: Khoa dung thu tu kmm_lock -> mmvm_lock
@@ -1644,13 +1659,15 @@ int kmem_sys_copy_from_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_ad
   // B2: Kiem tra dieu kien dau vao va User/Kernel MM
   if (caller == NULL || caller->mm == NULL ||
       caller->krnl == NULL || caller->krnl->mm == NULL ||
-      size == 0) {
+      size == 0||src >= MAXREG || dst >=MAXREG) {
     pthread_mutex_unlock(&mmvm_lock);
     pthread_mutex_unlock(&kmm_lock);
     return -1;
   }
  
   // B3: Tim region va rgid trong User MM va Kernel MM theo dia chi ao
+  addr_t src_addr = caller->regs[src];
+  addr_t dst_addr  =caller->regs[dst];
   int source_rgid = -1;
   int dest_rgid = -1;
   struct vm_rg_struct *user_region = get_symrg_byaddr(caller->mm, src_addr, &source_rgid);
@@ -1698,7 +1715,7 @@ int kmem_sys_copy_from_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_ad
  * @offset: do lech bat dau copy trong region
  * @size: so byte can copy
  */
-int kmem_sys_copy_to_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_addr,
+int kmem_sys_copy_to_user(struct pcb_t *caller, addr_t src, addr_t dst,
                           uint32_t offset, uint32_t size)
 {
   // B1: Khoa dung thu tu kmm_lock -> mmvm_lock
@@ -1708,13 +1725,15 @@ int kmem_sys_copy_to_user(struct pcb_t *caller, addr_t src_addr, addr_t dst_addr
   // B2: Kiem tra dieu kien dau vao va Kernel/User MM
   if (caller == NULL || caller->mm == NULL ||
       caller->krnl == NULL || caller->krnl->mm == NULL ||
-      size == 0) {
+      size == 0 ||src >= MAXREG || dst >=MAXREG) {
     pthread_mutex_unlock(&mmvm_lock);
     pthread_mutex_unlock(&kmm_lock);
     return -1;
   }
  
   // B3: Tim region va rgid trong Kernel MM va User MM theo dia chi ao
+  addr_t src_addr = caller->regs[src];
+  addr_t dst_addr = caller->regs[dst];
   int source_rgid = -1;
   int dest_rgid = -1;
   struct vm_rg_struct *kernel_region = get_symrg_byaddr(caller->krnl->mm, src_addr, &source_rgid);
@@ -1774,8 +1793,8 @@ int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t desti
   // B2: Lay dia chi ao tu thanh ghi va goi syscall 17 (SYSMEM_COPY_FROM_USER)
   struct sc_regs regs = {0};
   regs.a1 = SYSMEM_COPY_FROM_USER;
-  regs.a2 = (arg_t)caller->regs[source];
-  regs.a3 = (arg_t)caller->regs[destination];
+  regs.a2 = (arg_t)source;
+  regs.a3 = (arg_t)destination;
   regs.a4 = (arg_t)offset;
   regs.a5 = (arg_t)size;
 
@@ -1801,8 +1820,8 @@ int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destina
   // B2: Lay dia chi ao tu thanh ghi va goi syscall 17 (SYSMEM_COPY_TO_USER)
   struct sc_regs regs = {0};
   regs.a1 = SYSMEM_COPY_TO_USER;
-  regs.a2 = (arg_t)caller->regs[source];
-  regs.a3 = (arg_t)caller->regs[destination];
+  regs.a2 = (arg_t)source;
+  regs.a3 = (arg_t)destination;
   regs.a4 = (arg_t)offset;
   regs.a5 = (arg_t)size;
 
