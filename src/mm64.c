@@ -690,63 +690,86 @@ addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend,
 /*
  * vm_map_kernel - map kernel virtual pages to RAM without SWAP/FIFO
  */
-addr_t vm_map_kernel_locked(struct pcb_t *caller, addr_t astart, addr_t aend,
-                                   addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
+
+addr_t vm_map_kernel_locked(
+    struct pcb_t *caller,
+    addr_t astart,
+    addr_t aend,
+    addr_t mapstart,
+    int incpgnum,
+    struct vm_rg_struct *ret_rg)
 {
-  // B1: Kiem tra Kernel MM, RAM va tham so mapping
-  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL ||
-      caller->krnl->mram == NULL || ret_rg == NULL || incpgnum <= 0 ||
-      mapstart % PAGING64_PAGESZ != 0)
-    return -1;
+    // B1: Validate input
+    if (caller == NULL || caller->krnl == NULL ||
+        caller->krnl->mm == NULL ||
+        caller->krnl->mram == NULL ||
+        ret_rg == NULL || incpgnum <= 0 ||
+        mapstart % PAGING64_PAGESZ != 0)
+        return (addr_t)-1;
 
-  struct mm_struct *kmm = caller->krnl->mm;
-  addr_t first_pgn = mapstart >> PAGING64_ADDR_PT_SHIFT;
-  if (kmm->pgd == NULL || first_pgn + (addr_t)incpgnum > PAGING64_MAX_PGN)
-    return -1;
+    struct mm_struct *kmm = caller->krnl->mm;
 
-  // B2: Cap phat truoc tat ca frame RAM; neu thieu thi rollback
-  addr_t *fpns = malloc((size_t)incpgnum * sizeof(addr_t));
-  if (fpns == NULL)
-    return -1;
+    addr_t first_pgn =
+        mapstart >> PAGING64_ADDR_PT_SHIFT;
 
-  int allocated = 0;
-  for (; allocated < incpgnum; allocated++)
-  {
-    if (MEMPHY_get_freefp(caller->krnl->mram, &fpns[allocated]) < 0)
-      break;
-  }
+    if (kmm->pgd == NULL ||
+        first_pgn >= PAGING64_MAX_PGN ||
+        (addr_t)incpgnum >
+            PAGING64_MAX_PGN - first_pgn)
+        return (addr_t)-1;
 
-  if (allocated != incpgnum)
-  {
-    // B2.1: Tra lai cac frame da lay neu khong du RAM cho Kernel
-    for (int i = 0; i < allocated; i++)
-      MEMPHY_put_freefp(caller->krnl->mram, fpns[i]);
-    free(fpns);
-    return -1;
-  }
+    // B2: Allocate physically contiguous RAM frames
+    addr_t first_fpn;
 
-  // B3: Map tung frame vao Kernel page table, khong dua vao FIFO User
-  for (int i = 0; i < incpgnum; i++)
-  {
-    addr_t pgn = first_pgn + (addr_t)i;
-    if (pte_set_fpn_locked(kmm, pgn, fpns[i], caller) < 0)
+    if (MEMPHY_get_freefp_contiguous(
+            caller->krnl->mram,
+            incpgnum,
+            &first_fpn) < 0)
+        return (addr_t)-1;
+
+    // B3: Map consecutive physical frames
+    int mapped = 0;
+
+    for (; mapped < incpgnum; mapped++)
     {
-      // B3.1: Rollback PTE va frame neu mapping gap loi
-      for (int j = 0; j < i; j++)
-        pte_set_entry_locked(kmm, first_pgn + (addr_t)j, 0, caller);
-      for (int j = 0; j < incpgnum; j++)
-        MEMPHY_put_freefp(caller->krnl->mram, fpns[j]);
-      free(fpns);
-      return -1;
-    }
-  }
+        addr_t pgn = first_pgn + (addr_t)mapped;
+        addr_t fpn = first_fpn + (addr_t)mapped;
 
-  // B4: Tra ve vung dia chi ao da duoc map
-  ret_rg->rg_start = mapstart;
-  ret_rg->rg_end = mapstart + (addr_t)incpgnum * PAGING64_PAGESZ;
-  ret_rg->rg_next = NULL;
-  free(fpns);
-  return 0;
+        if (pte_set_fpn_locked(kmm, pgn, fpn, caller) < 0)
+            break;
+    }
+
+    // B4: Rollback if any mapping operation fails
+    if (mapped != incpgnum)
+    {
+        // Remove previously installed PTEs
+        for (int i = 0; i < mapped; i++)
+        {
+            pte_set_entry_locked(
+                kmm,
+                first_pgn + (addr_t)i,
+                0,
+                caller);
+        }
+
+        // Return the entire contiguous range to RAM
+        for (int i = 0; i < incpgnum; i++)
+        {
+            MEMPHY_put_freefp(
+                caller->krnl->mram,
+                first_fpn + (addr_t)i);
+        }
+
+        return (addr_t)-1;
+    }
+
+    // B5: Return mapped virtual region
+    ret_rg->rg_start = mapstart;
+    ret_rg->rg_end =
+        mapstart + (addr_t)incpgnum * PAGING64_PAGESZ;
+    ret_rg->rg_next = NULL;
+
+    return 0;
 }
 
 addr_t vm_map_kernel(struct pcb_t *caller, addr_t astart, addr_t aend,
