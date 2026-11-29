@@ -176,7 +176,8 @@ int init_memphy(struct memphy_struct *mp, addr_t max_size, int randomflg);
 // ham them
 //
 int MEMPHY_destroy(struct memphy_struct *mp);
-
+// HAM xin cap phat 1 vung frame lien tuc
+int MEMPHY_get_freefp_contiguous( struct memphy_struct *mp,int count,addr_t *first_fpn);
 /* print list */
 int print_list_fp(struct framephy_struct *fp);
 int print_list_rg(struct vm_rg_struct *rg);

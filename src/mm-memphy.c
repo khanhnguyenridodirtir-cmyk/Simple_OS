@@ -265,6 +265,118 @@ int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *retfpn)
    return 0;
 }
 /*
+ * Allocate a physically contiguous range of free frames.
+ * All-or-nothing allocation under MEMPHY lock.
+ *
+ * Return:
+ *   0  : success
+ *  -1  : invalid input or no contiguous range available
+ */
+int MEMPHY_get_freefp_contiguous(
+    struct memphy_struct *mp,
+    int count,
+    addr_t *first_fpn)
+{
+    if (mp == NULL || first_fpn == NULL || count <= 0)
+        return -1;
+
+#ifdef MM64
+    addr_t page_size = PAGING64_PAGESZ;
+#else
+    addr_t page_size = PAGING_PAGESZ;
+#endif
+
+    if (page_size == 0 || mp->maxsz <= 0)
+        return -1;
+
+    addr_t total_frames = (addr_t)mp->maxsz / page_size;
+
+    if ((addr_t)count > total_frames)
+        return -1;
+
+    pthread_mutex_lock(&mp->lock);
+
+    /*
+     * B1: Find a contiguous range.
+     * Do not modify free/used lists yet.
+     */
+    addr_t selected = (addr_t)-1;
+
+    for (addr_t start = 0;
+         start <= total_frames - (addr_t)count;
+         start++)
+    {
+        int found = 1;
+
+        for (int i = 0; i < count; i++)
+        {
+            addr_t target = start + (addr_t)i;
+
+            struct framephy_struct *node =
+                mp->free_fp_list;
+
+            while (node != NULL && node->fpn != target)
+                node = node->fp_next;
+
+            if (node == NULL)
+            {
+                found = 0;
+                break;
+            }
+        }
+
+        if (found)
+        {
+            selected = start;
+            break;
+        }
+    }
+
+    /*
+     * B2: No suitable contiguous range.
+     */
+    if (selected == (addr_t)-1)
+    {
+        pthread_mutex_unlock(&mp->lock);
+        return -1;
+    }
+
+    /*
+     * B3: Move all selected frames from FREE to USED.
+     * The lock prevents other CPUs from taking them.
+     */
+    for (int i = 0; i < count; i++)
+    {
+        addr_t target = selected + (addr_t)i;
+
+        struct framephy_struct **link =
+            &mp->free_fp_list;
+
+        while (*link != NULL && (*link)->fpn != target)
+            link = &(*link)->fp_next;
+
+        /* Should never happen after successful search. */
+        if (*link == NULL)
+        {
+            pthread_mutex_unlock(&mp->lock);
+            return -1;
+        }
+
+        struct framephy_struct *node = *link;
+
+        *link = node->fp_next;
+
+        node->fp_next = mp->used_fp_list;
+        mp->used_fp_list = node;
+    }
+
+    *first_fpn = selected;
+
+    pthread_mutex_unlock(&mp->lock);
+
+    return 0;
+}
+/*
  *  MEMPHY_dump - dump memphy content
  *  @mp: memphy struct
  */
