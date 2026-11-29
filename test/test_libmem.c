@@ -651,8 +651,13 @@ static void run_lm20(void)
     TEST_ASSERT_EQ(0, env.kmm.symrgtbl[0].rg_start);
     TEST_ASSERT_EQ(2 * page_sz, env.kmm.symrgtbl[0].rg_end);
 
-    TEST_ASSERT(PAGING_PAGE_PRESENT(pte_get_entry(&env.kmm, 0, &proc)) != 0);
-    TEST_ASSERT(PAGING_PAGE_PRESENT(pte_get_entry(&env.kmm, 1, &proc)) != 0);
+    addr_t pte0 = pte_get_entry(&env.kmm, 0, &proc);
+    addr_t pte1 = pte_get_entry(&env.kmm, 1, &proc);
+
+    TEST_ASSERT(PAGING_PAGE_PRESENT(pte0) != 0);
+    TEST_ASSERT(PAGING_PAGE_PRESENT(pte1) != 0);
+    /* Hai virtual page lien tiep phai tro den hai physical frame lien tiep. */
+    TEST_ASSERT_EQ(PAGING_FPN(pte0) + 1, PAGING_FPN(pte1));
     TEST_ASSERT(env.kmm.fifo_pgn == NULL);
 
     /* libfree should find this address in Kernel MM, clear the register and
@@ -832,6 +837,72 @@ static void run_lm24(void)
     lm_env_destroy(&env);
 }
 
+/*
+ * LM25: KMALLOC tu choi khi RAM con du frame nhung khong co day frame lien tiep.
+ *
+ * Tao RAM 6 frame, giu cac frame le o USED list va chi tra cac frame chan ve
+ * FREE list. Khi do FREE list co du 3 frame nhung khong co cap frame lien tiep.
+ */
+static void run_lm25(void)
+{
+    struct lm_test_env env;
+    struct pcb_t proc;
+    struct mm_struct mm;
+    addr_t held_fpns[6];
+    addr_t page_sz = (addr_t)test_memphy_page_size();
+
+    lm_env_init(&env, 6, 4);
+    lm_proc_init(&env, &proc, &mm, 125);
+
+    /* Lay het frame de chu dong tao trang thai phan manh. */
+    for (int i = 0; i < 6; ++i) {
+        TEST_ASSERT_EQ(0, MEMPHY_get_freefp(&env.mram, &held_fpns[i]));
+    }
+
+    /*
+     * Chi tra cac frame co FPN chan. Cac frame le van nam trong USED list.
+     * FREE list chi con cac frame chan (0, 2, 4), khong co cap lien tiep.
+     */
+    for (int i = 0; i < 6; ++i) {
+        if ((held_fpns[i] % 2) == 0) {
+            TEST_ASSERT_EQ(0, MEMPHY_put_freefp(&env.mram, held_fpns[i]));
+        }
+    }
+
+    TEST_ASSERT_EQ(1, verify_memphy_invariants(&env.mram, 6));
+
+    struct vm_area_struct *kvma = get_vma_by_num(&env.kmm, 0);
+    TEST_ASSERT(kvma != NULL);
+
+    addr_t old_sbrk = kvma->sbrk;
+    addr_t old_vm_end = kvma->vm_end;
+
+    /* Con 3 frame free nhung khong co 2 frame vat ly lien tiep. */
+    int ret = libkmem_malloc(&proc, (uint32_t)(2 * page_sz), 0);
+    TEST_ASSERT_EQ(-1, ret);
+
+    /* Cap phat that bai khong duoc cap nhat symbol, break hay PTE. */
+    TEST_ASSERT_EQ((addr_t)-1, proc.regs[0]);
+    TEST_ASSERT_EQ(0, env.kmm.symrgtbl[0].rg_start);
+    TEST_ASSERT_EQ(0, env.kmm.symrgtbl[0].rg_end);
+    TEST_ASSERT_EQ(old_sbrk, kvma->sbrk);
+    TEST_ASSERT_EQ(old_vm_end, kvma->vm_end);
+    TEST_ASSERT_EQ(0, PAGING_PAGE_PRESENT(pte_get_entry(&env.kmm, 0, &proc)));
+    TEST_ASSERT_EQ(0, PAGING_PAGE_PRESENT(pte_get_entry(&env.kmm, 1, &proc)));
+
+    /* Tra lai cac frame le da tam giu. */
+    for (int i = 0; i < 6; ++i) {
+        if ((held_fpns[i] % 2) != 0) {
+            TEST_ASSERT_EQ(0, MEMPHY_put_freefp(&env.mram, held_fpns[i]));
+        }
+    }
+
+    TEST_ASSERT_EQ(1, verify_memphy_invariants(&env.mram, 6));
+
+    lm_proc_destroy(&proc, &mm);
+    lm_env_destroy(&env);
+}
+
 #define RUN_TEST(id, description, function) do { \
     test_begin((id), (description)); \
     function(); \
@@ -864,6 +935,7 @@ int main(void)
     RUN_TEST("LM22", "FREE all process memory and verify invariants", run_lm22);
     RUN_TEST("LM23", "Route SMALL / MEDIUM / LARGE VMAs via 5-level paging", run_lm23);
     RUN_TEST("LM24", "DMA multi-page split, RAW/WAR hazard blocking, and IRQ completion", run_lm24);
+    RUN_TEST("LM25", "KMALLOC rejects fragmented RAM without contiguous frames", run_lm25);
 
     test_summary();
     return 0;
